@@ -119,7 +119,7 @@ go test ./pool -count=1                 # тесты (1 млн задач, пр�
 ```
 
 GUI — в отдельном модуле `../pool-gui` (Fyne 2.6, CGO; пул подключён
-через `replace itmo-parallelism => ../itmo-parallelism`):
+через `replace itmo-parallelism => ../pool`):
 
 ```
 cd ..\pool-gui
