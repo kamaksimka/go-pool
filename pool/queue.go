@@ -2,13 +2,16 @@ package pool
 
 import "sync"
 
-// workQueue — потокобезопасная очередь задач с пакетным забором:
-// popBatch за один захват мьютекса снимает до len(dst) задач.
+// workQueue хранит задачи в порядке поступления. Один мьютекс защищает
+// очередь и число воркеров, чтобы сокращение не нарушало границы пула.
 type workQueue struct {
-	mu     sync.Mutex
-	items  []func()
-	closed bool
-	cond   *sync.Cond
+	mu      sync.Mutex
+	cond    *sync.Cond
+	items   []func()
+	head    int // индекс первой ожидающей задачи
+	closed  bool
+	workers int
+	retire  int // сколько свободных воркеров могут выйти
 }
 
 func newWorkQueue(prealloc int) *workQueue {
@@ -17,72 +20,57 @@ func newWorkQueue(prealloc int) *workQueue {
 	return q
 }
 
+// pending вызывается под q.mu.
+func (q *workQueue) pending() int { return len(q.items) - q.head }
+
 func (q *workQueue) push(t func()) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		panic("pool: Enqueue after Shutdown")
+	}
+	q.retire = 0
+	// Сдвигаем хвост только при нехватке места и после освобождения
+	// хотя бы половины буфера. Так не приходится копировать его при каждом чтении.
+	if len(q.items) == cap(q.items) && q.head > 0 && q.head >= q.pending() {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
+	}
 	q.items = append(q.items, t)
 	q.cond.Signal()
-	q.mu.Unlock()
 }
 
-// popBatch забирает до len(dst) задач без блокировки.
-// Возвращает (n, closed): closed == true только если очередь пуста И закрыта.
-func (q *workQueue) popBatch(dst []func()) (int, bool) {
+// popBatch забирает задачи или ждёт их, если wait=true.
+// Второй результат сообщает воркеру, что пора выйти.
+func (q *workQueue) popBatch(dst []func(), wait bool) (int, bool) {
 	q.mu.Lock()
-	n := len(q.items)
-	if n > len(dst) {
-		n = len(dst)
-	}
-	for i := 0; i < n; i++ {
-		dst[i] = q.items[i]
-	}
-	q.items = append(q.items[:0], q.items[n:]...)
-	closed := q.closed
-	q.mu.Unlock()
-	if n == 0 && closed {
-		return 0, true
-	}
-	return n, false
-}
-
-// popBlocking блокируется на Cond до непустой очереди, стопа или закрытия.
-// Возвращает (n, closed): closed == true — выходим из пула.
-func (q *workQueue) popBlocking(dst []func(), stop <-chan struct{}) (int, bool) {
-	q.mu.Lock()
-	for len(q.items) == 0 && !q.closed {
-		select {
-		case <-stop:
-			q.mu.Unlock()
+	defer q.mu.Unlock()
+	for q.pending() == 0 {
+		if q.closed || q.retire > 0 {
+			if q.retire > 0 {
+				q.retire--
+			}
+			q.workers--
 			return 0, true
-		default:
+		}
+		if !wait {
+			return 0, false
 		}
 		q.cond.Wait()
 	}
-	if len(q.items) == 0 {
-		q.mu.Unlock()
-		return 0, true // закрыта и пуста — drain завершён
+	// Маленькую очередь делим между воркерами, чтобы один воркер
+	// не забрал сразу все задачи, пока остальные ждут.
+	limit := min(len(dst), 1+(q.pending()-1)/q.workers)
+	n := copy(dst[:limit], q.items[q.head:])
+	clear(q.items[q.head : q.head+n])
+	q.head += n
+	if q.head == len(q.items) {
+		q.head = 0
+		q.items = q.items[:0]
 	}
-	n := len(dst)
-	if n > len(q.items) {
-		n = len(q.items)
-	}
-	copy(dst, q.items[:n])
-	q.items = append(q.items[:0], q.items[n:]...)
-	q.mu.Unlock()
 	return n, false
-}
-
-func (q *workQueue) len() int {
-	q.mu.Lock()
-	n := len(q.items)
-	q.mu.Unlock()
-	return n
-}
-
-// wake разбуждает одного ожидающего (для остановки лишнего воркера).
-func (q *workQueue) wake() {
-	q.mu.Lock()
-	q.cond.Signal()
-	q.mu.Unlock()
 }
 
 func (q *workQueue) close() {

@@ -2,14 +2,14 @@ package pool
 
 import "time"
 
-// Defaults для необязательных параметров.
+// Значения по умолчанию и ограничения на размер пачек.
 const (
 	defaultIdleTimeout   = 2 * time.Second
 	defaultTickInterval  = 100 * time.Millisecond
-	defaultSpinAttempts  = 16 // ~ десятки–сотни микросекунд
+	defaultSpinAttempts  = 16
 	defaultQueueSize     = 4096
-	defaultBacklogStreak = 3 // тиков подряд с бэклогом перед ростом
-	batchSize            = 8 // задач за один захват очереди (амортизация)
+	defaultBacklogStreak = 3 // проверок подряд перед ростом
+	batchSize            = 8 // задач за один захват очереди
 	growBatchPerTick     = 2 // пакетный рост: максимум новых воркеров за тик
 	shrinkBatchPerTick   = 2 // постепенное сокращение: максимум остановок за тик
 )
@@ -21,18 +21,17 @@ type Option func(*Pool)
 // (сверх MinWorkers) останавливаются. По умолчанию 2 секунды.
 func WithIdleTimeout(d time.Duration) Option { return func(p *Pool) { p.idle = d } }
 
-// WithTickInterval задаёт период проверки менеджера. По умолчанию 100 мс.
+// WithTickInterval задаёт положительный интервал между проверками нагрузки. По умолчанию 100 мс.
 func WithTickInterval(d time.Duration) Option { return func(p *Pool) { p.tick = d } }
 
-// WithSpinAttempts задаёт число спин-проб перед блокировкой воркера.
+// WithSpinAttempts задаёт число повторных проверок очереди перед блокировкой.
+// Ноль отключает повторные проверки. По умолчанию их 16.
 func WithSpinAttempts(n int) Option { return func(p *Pool) { p.spin = n } }
 
 // WithQueueSize задаёт стартовую ёмкость предвыделенного буфера очереди.
-// Сами задачи сверху не ограничиваются — это только оптимизация аллокации.
+// Очередь растёт по мере необходимости. По умолчанию выделено 4096 мест.
 func WithQueueSize(n int) Option { return func(p *Pool) { p.queueSize = n } }
 
-// WithBacklogStreak задаёт, сколько тиков подряд должна держаться
-// забитая очередь, прежде чем менеджер начнёт растить воркеров.
-// Защита от ложного роста на коротких всплесках (миллион микротасок).
-// По умолчанию 3.
+// WithBacklogStreak задаёт число последовательных проверок, при которых
+// нагрузка должна превышать порог роста. Минимум 1, по умолчанию 3.
 func WithBacklogStreak(n int) Option { return func(p *Pool) { p.streak = n } }

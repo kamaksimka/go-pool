@@ -1,25 +1,5 @@
-// Package pool — пул горутин с фиксированным минимумом воркеров,
-// запускаемых при инициализации, блокировкой/пробуждением на общей очереди,
-// ростом до max под нагрузкой и сокращением лишних воркеров после простоя.
-//
-// Архитектура (три компонента):
-//
-//  1. Общая очередь задач (queue.go) — мьютекс + слайс + sync.Cond,
-//     с пакетным забором: один захват мьютекса снимает до 8 задач
-//     (амортизация синхронизации на микротасках).
-//  2. Воркеры (worker.go, горутины) — цикл: забрать пачку (сначала без
-//     блокировки, затем короткий спин, затем блокировка на Cond) →
-//     выполнить.
-//  3. Менеджер (manager.go) — time.Ticker: смотрит на длину очереди и
-//     время простоя, запускает новых воркеров (рост) или останавливает
-//     лишние (сокращение).
-//
-// Файлы: pool.go (ядро + публичный API), options.go (опции New),
-// queue.go (очередь), worker.go (воркеры), manager.go (рост/сокращение),
-// pool_test.go (тесты).
-//
-// Запреты (по ТЗ): внутри пула нет готовых пулов и «go на каждую задачу»;
-// runtime.NumCPU/Gosched — только эвристики.
+// Package pool реализует пул горутин с общей очередью и динамическим
+// числом воркеров. Для создания пула используйте New.
 package pool
 
 import (
@@ -37,28 +17,28 @@ type Pool struct {
 	tick      time.Duration
 	spin      int
 	queueSize int
-	streak    int // порог устойчивого бэклога (тиков подряд) для роста
+	streak    int // число проверок подряд перед ростом
 
-	workersMu     sync.Mutex
-	workers       []*worker
-	backlogStreak int // сколько тиков подряд очередь была забита
+	// Эти поля изменяет только менеджер.
+	backlogStreak int
+	lastCompleted int64
+	idleSince     time.Time
 
-	running      atomic.Int64 // воркеров сейчас занято задачами
-	maxParallel  atomic.Int64 // максимальный уровень параллелизма
-	completed    atomic.Int64 // задач завершено (в т.ч. упавших в panic)
-	started      atomic.Int64 // воркеров запущено всего
-	stopped      atomic.Int64 // воркеров остановлено всего
-	recovered    atomic.Int64 //_panics, погашенных recover
-	lastActivity atomic.Int64 // unixnano последнего получения/завершения задачи
+	running     atomic.Int64 // воркеров сейчас занято задачами
+	maxParallel atomic.Int64 // максимальный уровень параллелизма
+	completed   atomic.Int64 // завершено задач, включая вызвавшие panic
+	started     atomic.Int64 // воркеров запущено всего
+	stopped     atomic.Int64 // воркеров остановлено всего
+	recovered   atomic.Int64 // перехвачено паник
 
-	wg           sync.WaitGroup   // живые воркеры + менеджер
-	done         chan struct{}    // закрывается при Shutdown (менеджер)
+	wg           sync.WaitGroup // живые воркеры + менеджер
+	done         chan struct{}  // закрывается при Shutdown (менеджер)
 	shutdownOnce sync.Once
-	closed       atomic.Bool // задачи больше не принимаются
 }
 
 // New создаёт пул и сразу запускает minWorkers воркеров.
-// minWorkers >= 1; maxWorkers подтягивается до minWorkers, если меньше.
+// Нижняя граница minWorkers равна 1, а maxWorkers — minWorkers.
+// При недопустимом значении опции New вызывает panic.
 func New(minWorkers, maxWorkers int, opts ...Option) *Pool {
 	if minWorkers < 1 {
 		minWorkers = 1
@@ -79,15 +59,17 @@ func New(minWorkers, maxWorkers int, opts ...Option) *Pool {
 	for _, o := range opts {
 		o(p)
 	}
-	p.q = newWorkQueue(p.queueSize)
-	p.lastActivity.Store(time.Now().UnixNano())
-
-	// Фаза 1: все минимальные воркеры — сразу при инициализации.
-	for i := 0; i < p.min; i++ {
-		p.startWorker()
+	if p.tick <= 0 || p.idle < 0 || p.spin < 0 || p.queueSize < 0 || p.streak < 1 {
+		panic("pool: invalid option")
 	}
+	p.q = newWorkQueue(p.queueSize)
 
-	// Менеджер количества воркеров.
+	p.q.mu.Lock()
+	for range p.min {
+		p.startWorkerLocked()
+	}
+	p.q.mu.Unlock()
+
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -96,22 +78,18 @@ func New(minWorkers, maxWorkers int, opts ...Option) *Pool {
 	return p
 }
 
-// Enqueue планит задачу в пул. Очередь не ограничена сверху
-// (предвыделенный буфер — только оптимизация аллокации);
-// обратная связь естественная: память под миллион ссылок — мегабайты.
+// Enqueue добавляет задачу в очередь без ограничения длины.
+// Если очередь уже закрыта вызовом Shutdown, Enqueue вызывает panic.
 func (p *Pool) Enqueue(task func()) {
-	if p.closed.Load() {
-		panic("pool: Enqueue after Shutdown")
-	}
 	p.q.push(task)
 }
 
-// Shutdown корректно завершает пул: закрывает очередь, воркеры добирают
-// остаток и выходят, менеджер останавливается; ждёт всех воркеров.
+// Shutdown прекращает приём задач и ждёт выполнения всех принятых задач
+// и выхода воркеров. Повторные и одновременные вызовы безопасны.
+// Не вызывайте Shutdown из задачи этого пула — она будет ждать саму себя.
 func (p *Pool) Shutdown() {
 	p.shutdownOnce.Do(func() {
-		p.closed.Store(true)
-		p.q.close() // воркеры: drain → пусто+closed → выход
+		p.q.close()
 		close(p.done)
 		p.wg.Wait()
 	})
@@ -123,24 +101,27 @@ type Stats struct {
 	MaxWorkers      int
 	Workers         int   // сейчас живых воркеров
 	ActiveWorkers   int64 // занято задачами прямо сейчас
-	MaxParallelism  int64 // достигнутый пик параллелизма
-	QueueLen        int   // задач в очереди сейчас
-	Completed       int64 // задач завершено
+	MaxParallelism  int64 // максимум одновременно выполнявшихся задач
+	QueueLen        int   // задач, ещё не взятых воркерами
+	Completed       int64 // завершено задач, включая вызвавшие panic
 	StartedWorkers  int64 // воркеров запущено всего
 	StoppedWorkers  int64 // воркеров остановлено всего
-	RecoveredPanics int64 // погашенных panic
+	RecoveredPanics int64 // перехвачено паник
 	IdleTimeout     time.Duration
 }
 
-// Stats возвращает снимок состояния пула.
+// Stats возвращает статистику пула. Во время работы значения счётчиков
+// могут меняться между чтениями.
 func (p *Pool) Stats() Stats {
+	p.q.mu.Lock()
+	defer p.q.mu.Unlock()
 	return Stats{
 		MinWorkers:      p.min,
 		MaxWorkers:      p.max,
-		Workers:         p.workerCount(),
+		Workers:         p.q.workers,
 		ActiveWorkers:   p.running.Load(),
 		MaxParallelism:  p.maxParallel.Load(),
-		QueueLen:        p.q.len(),
+		QueueLen:        p.q.pending(),
 		Completed:       p.completed.Load(),
 		StartedWorkers:  p.started.Load(),
 		StoppedWorkers:  p.stopped.Load(),

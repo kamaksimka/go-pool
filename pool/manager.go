@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-// manage — менеджер количества воркеров: периодический тик
-// (time.Ticker, аналог System.Threading.Timer) с проверкой adjust.
 func (p *Pool) manage() {
 	t := time.NewTicker(p.tick)
 	defer t.Stop()
@@ -20,64 +18,45 @@ func (p *Pool) manage() {
 	}
 }
 
-// adjust — одна периодическая проверка: рост по backlog, сокращение по простою.
+// adjust проверяет нагрузку один раз за тик.
 func (p *Pool) adjust() {
-	qlen := p.q.len()
-	now := time.Now().UnixNano()
-	if qlen > 0 {
-		p.lastActivity.Store(now)
+	q := p.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
 	}
-	n := p.workerCount()
 
-	// Рост: бэклог должен держаться УСТОЙЧИВО (p.streak тиков подряд),
-	// иначе короткий всплеск из микротасок накрутит лишние воркеры,
-	// которые будут только конкурировать за общую очередь.
-	if n < p.max {
-		cpus := runtime.NumCPU()
-		if qlen > n*2 || (qlen > cpus && qlen > n) {
-			p.backlogStreak++
-		} else {
-			p.backlogStreak = 0
-		}
+	n, pending := q.workers, q.pending()
+	active, completed := p.running.Load(), p.completed.Load()
+	progress := completed - p.lastCompleted
+	p.lastCompleted = completed
+
+	// Если очередь удаётся обработать за один интервал, рост не нужен.
+	// При отсутствии прогресса даже одна ожидающая задача важна.
+	busy := active >= int64(min(n, runtime.GOMAXPROCS(0)))
+	if n < p.max && busy && int64(pending) > progress {
+		p.backlogStreak++
 		if p.backlogStreak >= p.streak {
-			add := p.max - n
-			if add > growBatchPerTick {
-				add = growBatchPerTick
-			}
-			for i := 0; i < add; i++ {
-				p.startWorker()
+			for range min(growBatchPerTick, p.max-n, pending) {
+				p.startWorkerLocked()
 			}
 		}
 	} else {
 		p.backlogStreak = 0
 	}
 
-	// Сокращение: очередь пуста и простои дольше idleTimeout —
-	// останавливаем часть лишних воркеров (постепенно, пачками).
-	idleNs := now - p.lastActivity.Load()
-	if n > p.min && qlen == 0 && idleNs >= int64(p.idle) {
-		p.stopExtra(shrinkBatchPerTick)
+	// Одна только пустая очередь не означает простой — у воркеров
+	// могут оставаться задачи в уже полученных пачках.
+	if pending > 0 || active > 0 || progress > 0 {
+		p.idleSince = time.Time{}
+		return
 	}
-}
-
-// stopExtra останавливает до n лишних воркеров (сверх min), начиная с
-// самых старых в реестре.
-func (p *Pool) stopExtra(n int) {
-	p.workersMu.Lock()
-	canStop := len(p.workers) - p.min
-	if n > canStop {
-		n = canStop
+	if p.idleSince.IsZero() {
+		p.idleSince = time.Now()
 	}
-	victims := make([]*worker, n)
-	copy(victims, p.workers[:n])
-	p.workers = p.workers[n:]
-	p.workersMu.Unlock()
-	for _, w := range victims {
-		select {
-		case <-w.stop:
-		default:
-			close(w.stop)
-		}
-		p.q.wake() // разбудить возможного блокированного жертву
+	if n > p.min && time.Since(p.idleSince) >= p.idle {
+		q.retire = min(shrinkBatchPerTick, n-p.min)
+		q.cond.Broadcast()
 	}
 }

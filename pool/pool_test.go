@@ -7,36 +7,23 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// 1. Сквозной тест: 1 000 000 задач, все выполнены ровно по одному разу.
-// ---------------------------------------------------------------------------
-
 func TestMillionTasks(t *testing.T) {
 	const n = 1_000_000
 	p := New(4, 16)
-	var done atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for i := 0; i < n; i++ {
-		p.Enqueue(func() {
-			done.Add(1)
-			wg.Done()
-		})
+	seen := make([]atomic.Int32, n)
+	for i := range n {
+		p.Enqueue(func() { seen[i].Add(1) })
 	}
-	wg.Wait()
-	if got := done.Load(); got != n {
-		t.Fatalf("done = %d, want %d", got, n)
+	p.Shutdown()
+	for i := range seen {
+		if got := seen[i].Load(); got != 1 {
+			t.Fatalf("task %d ran %d times", i, got)
+		}
 	}
 	if got := p.Stats().Completed; got != n {
 		t.Fatalf("completed = %d, want %d", got, n)
 	}
-	p.Shutdown()
 }
-
-// ---------------------------------------------------------------------------
-// 2. Повторное пробуждение: пул простаивал (воркеры в блокировке),
-//    новая партия задач — те же воркеры проснулись, новых не родилось.
-// ---------------------------------------------------------------------------
 
 func TestWakeAfterIdle(t *testing.T) {
 	p := New(2, 2, WithIdleTimeout(300*time.Millisecond), WithTickInterval(50*time.Millisecond))
@@ -48,7 +35,7 @@ func TestWakeAfterIdle(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Пауза дольше idle: воркеры гарантированно уснули.
+	// Пауза дольше idle: даём воркерам время перейти к ожиданию.
 	time.Sleep(500 * time.Millisecond)
 
 	var wg2 sync.WaitGroup
@@ -57,6 +44,7 @@ func TestWakeAfterIdle(t *testing.T) {
 		p.Enqueue(wg2.Done)
 	}
 	wg2.Wait()
+	p.Shutdown()
 
 	st := p.Stats()
 	if st.Completed != 20 {
@@ -65,12 +53,7 @@ func TestWakeAfterIdle(t *testing.T) {
 	if st.StartedWorkers != 2 {
 		t.Fatalf("started = %d, want 2 (пробуждение тех же воркеров)", st.StartedWorkers)
 	}
-	p.Shutdown()
 }
-
-// ---------------------------------------------------------------------------
-// 3. Конкурентная отправка: несколько горутин-отправителей — ни потерь, ни дублей.
-// ---------------------------------------------------------------------------
 
 func TestConcurrentEnqueue(t *testing.T) {
 	const producers = 8
@@ -90,6 +73,7 @@ func TestConcurrentEnqueue(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	p.Shutdown()
 	total := int64(0)
 	for i := 0; i < producers; i++ {
 		total += counters[i].Load()
@@ -100,63 +84,45 @@ func TestConcurrentEnqueue(t *testing.T) {
 	if total != producers*perProducer {
 		t.Fatalf("total = %d, want %d", total, producers*perProducer)
 	}
-	p.Shutdown()
 }
-
-// ---------------------------------------------------------------------------
-// 4. Рост и сокращение: под нагрузкой воркеры растут до max,
-//    после простоя возвращаются к min.
-// ---------------------------------------------------------------------------
 
 func TestGrowAndShrink(t *testing.T) {
-	const tasks = 2000
-	p := New(2, 8, WithIdleTimeout(300*time.Millisecond), WithTickInterval(50*time.Millisecond))
-
-	var done atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(tasks)
-	for i := 0; i < tasks; i++ {
+	p := New(2, 8, WithIdleTimeout(100*time.Millisecond), WithTickInterval(10*time.Millisecond))
+	defer p.Shutdown()
+	release := make(chan struct{})
+	started := make(chan struct{}, 8)
+	// Держим воркеров занятыми независимо от скорости машины.
+	for range 8 * batchSize {
 		p.Enqueue(func() {
-			time.Sleep(time.Millisecond)
-			done.Add(1)
-			wg.Done()
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
 		})
 	}
-
-	// Под нагрузкой воркеры должны вырасти хотя бы до 3.
-	grew := false
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if p.Stats().Workers > 2 {
-			grew = true
-			break
+	deadline := time.After(3 * time.Second)
+	for range 8 {
+		select {
+		case <-started:
+		case <-deadline:
+			close(release)
+			t.Fatal("пул не вырос до восьми занятых воркеров")
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	wg.Wait()
-	if !grew {
-		t.Fatalf("воркеры не выросли сверх min под нагрузкой")
-	}
-
-	// После простоя — сокращение обратно к min.
-	shrunk := false
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if p.Stats().Workers == 2 {
-			shrunk = true
-			break
+	close(release)
+	deadline = time.After(3 * time.Second)
+	for p.Stats().Workers != 2 {
+		select {
+		case <-deadline:
+			t.Fatal("пул не сократился до двух воркеров")
+		case <-time.After(10 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	if !shrunk {
-		t.Fatalf("воркеры не сократились до min после простоя: workers = %d", p.Stats().Workers)
+	if st := p.Stats(); st.StartedWorkers != 8 || st.MaxParallelism != 8 {
+		t.Fatalf("unexpected worker counts: %+v", st)
 	}
-	p.Shutdown()
 }
-
-// ---------------------------------------------------------------------------
-// 5. panic в задаче не роняет пул и остальные задачи.
-// ---------------------------------------------------------------------------
 
 func TestPanicDoesNotKillPool(t *testing.T) {
 	p := New(2, 4)
@@ -178,41 +144,30 @@ func TestPanicDoesNotKillPool(t *testing.T) {
 	if got := done.Load(); got != tasks-tasks/10 {
 		t.Fatalf("done = %d, want %d", got, tasks-tasks/10)
 	}
+	wg.Add(5)
+	for range 5 {
+		p.Enqueue(wg.Done)
+	}
+	wg.Wait()
+	p.Shutdown()
 	st := p.Stats()
 	if st.RecoveredPanics != tasks/10 {
 		t.Fatalf("recovered = %d, want %d", st.RecoveredPanics, tasks/10)
 	}
-	if st.Completed != tasks {
-		t.Fatalf("completed = %d, want %d", st.Completed, tasks)
+	if st.Completed != tasks+5 {
+		t.Fatalf("completed = %d, want %d", st.Completed, tasks+5)
 	}
-	// Пул жив: ещё одна партия проходит.
-	var wg2 sync.WaitGroup
-	wg2.Add(5)
-	for i := 0; i < 5; i++ {
-		p.Enqueue(wg2.Done)
-	}
-	wg2.Wait()
-	p.Shutdown()
 }
-
-// ---------------------------------------------------------------------------
-// 6. Shutdown добирает очередь (graceful drain).
-// ---------------------------------------------------------------------------
 
 func TestShutdownDrains(t *testing.T) {
 	p := New(2, 2, WithTickInterval(50*time.Millisecond))
 	const tasks = 1000
 	var done atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(tasks)
-	for i := 0; i < tasks; i++ {
-		p.Enqueue(func() {
-			done.Add(1)
-			wg.Done()
-		})
+	for range tasks {
+		p.Enqueue(func() { done.Add(1) })
 	}
-	p.Shutdown() // сразу, не дожидаясь
-	wg.Wait()
+	// Проверяем гарантию самого Shutdown без дополнительного ожидания.
+	p.Shutdown()
 	if got := done.Load(); got != tasks {
 		t.Fatalf("done = %d, want %d", got, tasks)
 	}
@@ -221,14 +176,47 @@ func TestShutdownDrains(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 7. Инвариант: все min воркеров живы сразу после инициализации.
-// ---------------------------------------------------------------------------
-
 func TestMinWorkersAtInit(t *testing.T) {
 	p := New(3, 6)
 	defer p.Shutdown()
 	if st := p.Stats(); st.Workers != 3 {
 		t.Fatalf("workers = %d, want 3 сразу после New", st.Workers)
+	}
+}
+
+func TestConcurrentShutdown(t *testing.T) {
+	p := New(2, 4, WithQueueSize(1))
+	var accepted, ran atomic.Int64
+	task := func() { ran.Add(1) }
+	submit := func() {
+		defer func() {
+			if r := recover(); r != nil && r != "pool: Enqueue after Shutdown" {
+				t.Errorf("unexpected panic: %v", r)
+			}
+		}()
+		p.Enqueue(task)
+		accepted.Add(1)
+	}
+	submit()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; submit() }()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; p.Shutdown() }()
+	}
+	close(start)
+	wg.Wait()
+	before := accepted.Load()
+	submit()
+	if accepted.Load() != before {
+		t.Fatal("accepted task after Shutdown")
+	}
+	st := p.Stats()
+	if ran.Load() != before || st.Completed != before || st.QueueLen != 0 || st.Workers != 0 || st.StartedWorkers != st.StoppedWorkers {
+		t.Fatalf("accepted=%d ran=%d stats=%+v", before, ran.Load(), st)
 	}
 }
